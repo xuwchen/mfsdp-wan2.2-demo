@@ -9,6 +9,7 @@ import random
 import sys
 from itertools import cycle
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -343,14 +344,26 @@ def train(model, text_encoder, vae, data_iter, optimizer, scheduler, criterion,
         step_start.record()
         optimizer.zero_grad(set_to_none=True)
 
+        # Class-API path: optimizer.zero_grad() is NOT monkey-patched to also
+        # zero the FSDP grad buffer, so do it explicitly.
+        if use_megatron_fsdp and hasattr(model, 'zero_grad_buffer'):
+            model.zero_grad_buffer()
+
         step_loss = 0.0
         fwd_time_ms = 0.0
         bwd_time_ms = 0.0
 
+        # Class-API wrapper exposes MegatronFSDP via model.module. Function-API
+        # returns the inner MegatronFSDP directly, so set_model_auto_sync lives
+        # on `model` itself. Resolve to the right object once per step.
+        if use_megatron_fsdp:
+            mfsdp_inner = model.module if hasattr(model, 'module') and \
+                hasattr(model.module, 'set_model_auto_sync') else model
+
         for micro_idx in range(grad_accum):
             is_last = (micro_idx == grad_accum - 1)
             if use_megatron_fsdp:
-                model.set_model_auto_sync(is_last)
+                mfsdp_inner.set_model_auto_sync(is_last)
             else:
                 model.set_requires_gradient_sync(is_last)
 
@@ -398,7 +411,16 @@ def train(model, text_encoder, vae, data_iter, optimizer, scheduler, criterion,
             bwd_time_ms += bwd_start.elapsed_time(bwd_end)
             step_loss += loss.item()
 
+        # Class-API path: optimizer.step() is NOT monkey-patched, so we must
+        # finish grad reduce-scatter and install the optimized fp32 weights back
+        # into the model parameters manually.
+        if use_megatron_fsdp and hasattr(model, 'finish_grad_sync'):
+            model.finish_grad_sync()
+
         optimizer.step()
+
+        if use_megatron_fsdp and hasattr(model.module, 'install_optimized_model_weights'):
+            model.module.install_optimized_model_weights()
         scheduler.step()
 
         step_end.record()
@@ -562,38 +584,88 @@ def main():
 
     # ---- FSDP wrapping (backend-dependent) ----
     if args.fsdp_backend == "megatron":
-        from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_shard import fully_shard
+        # Class-API path: build TransformerConfig-shaped stub + DDPConfig + a
+        # ProcessGroupCollection from the existing DeviceMesh, then wrap with
+        # FullyShardedDataParallel. Unlike the function-API path, the optimizer
+        # is built AFTER wrapping (because the class API does not touch the
+        # optimizer at all).
+        from megatron.core.distributed.fsdp import FullyShardedDataParallel
+        from megatron.core.distributed.distributed_data_parallel_config import (
+            DistributedDataParallelConfig,
+        )
+        from megatron.core.process_groups_config import ProcessGroupCollection
 
-        # Megatron-FSDP: optimizer BEFORE fully_shard (re-registers params internally)
+        # Minimal config stub: FullyShardedDataParallel only reads a small set of
+        # TransformerConfig fields (calculate_per_token_loss, init_model_with_meta_device,
+        # fp8, fp8_recipe, gated_linear_unit, config_logger_dir). A SimpleNamespace
+        # is enough to avoid pulling a full TransformerConfig into a non-mcore script.
+        # NOTE: must not shadow the outer Wan `config` (WAN_CONFIGS[...]), which is
+        # still read later (e.g. config.num_train_timesteps, config.patch_size).
+        fsdp_config = SimpleNamespace(
+            calculate_per_token_loss=False,
+            init_model_with_meta_device=False,
+            fp8=None,
+            fp8_recipe=None,
+            gated_linear_unit=False,
+            config_logger_dir='',
+        )
+
+        ddp_config = DistributedDataParallelConfig(
+            grad_reduce_in_fp32=args.grad_reduce_in_fp32,
+            overlap_grad_reduce=args.overlap_grad_reduce,
+            overlap_param_gather=args.overlap_param_gather,
+            check_for_nan_in_grad=True,
+            average_in_collective=False,
+            data_parallel_sharding_strategy=args.zero_dp_strategy,
+            outer_dp_sharding_strategy=(
+                args.outer_dp_strategy if use_hsdp else "no_shard"
+            ),
+            preserve_fp32_weights=args.preserve_fp32_weights,
+            num_distributed_optimizer_instances=(
+                args.dp_outer_size if use_hsdp else 1
+            ),
+            nccl_ub=args.nccl_ub,
+            fsdp_double_buffer=args.fsdp_double_buffer or args.nccl_ub,
+            disable_symmetric_registration=args.disable_symmetric_registration,
+            fp8_param_gather=False,
+        )
+
+        # Build a ProcessGroupCollection from the DeviceMesh so we don't need
+        # to initialize megatron.core.parallel_state globally.
+        pg_collection = ProcessGroupCollection()
+        pg_collection.tp = device_mesh[TP].get_group()
+        if use_hsdp:
+            pg_collection.dp_cp = device_mesh[HSDP].get_group()
+            pg_collection.intra_dp_cp = device_mesh[DP_SHARD_CP].get_group()
+            pg_collection.inter_dist_opt = device_mesh[DP_OUTER].get_group()
+        else:
+            pg_collection.dp_cp = device_mesh[DP_SHARD_CP].get_group()
+
+        logger.info("Wrapping with Megatron-FSDP (FullyShardedDataParallel class API)...")
+        logger.info(f"Zero DP strategy: {args.zero_dp_strategy}")
+        model = FullyShardedDataParallel(
+            config=fsdp_config,
+            ddp_config=ddp_config,
+            module=model,
+            fsdp_unit_modules=[WanAttentionBlock],
+            disable_bucketing=False,
+            device=device,
+            pg_collection=pg_collection,
+        )
+        # Disable per-microbatch auto-sync: the train loop drives sync manually
+        # via set_model_auto_sync(is_last) + finish_grad_sync(), which is
+        # essential for gradient accumulation overlap.
+        model.module.set_model_auto_sync(False)
+
+        # IMPORTANT: optimizer is built AFTER the wrap — the class API does not
+        # re-register parameters into a provided optimizer, so the optimizer
+        # must see the (already-sharded) DTensor parameters from the wrapped model.
         optimizer = AdamW(
             model.parameters(),
             lr=args.learning_rate,
             weight_decay=args.weight_decay,
         )
-
-        logger.info("Wrapping with Megatron-FSDP...")
-        logger.info(f"Zero DP strategy: {args.zero_dp_strategy}")
-        model, optimizer = fully_shard(
-            module=model,
-            optimizer=optimizer,
-            device_mesh=device_mesh,
-            dp_shard_dim=DP_SHARD_CP,
-            dp_outer_dim=DP_OUTER if use_hsdp else None,
-            tp_dim=TP,
-            hybrid_fsdp_group=device_mesh[HSDP].get_group() if use_hsdp else None,
-            fsdp_unit_modules=[WanAttentionBlock],
-            zero_dp_strategy=args.zero_dp_strategy,
-            outer_dp_sharding_strategy=args.outer_dp_strategy if use_hsdp else "no_shard",
-            preserve_fp32_weights=args.preserve_fp32_weights,
-            grad_reduce_in_fp32=args.grad_reduce_in_fp32,
-            sync_model_each_microbatch=False,  # Essential for gradient accumulation
-            overlap_grad_reduce=args.overlap_grad_reduce,
-            overlap_param_gather=args.overlap_param_gather,
-            fsdp_double_buffer=args.fsdp_double_buffer,
-            nccl_ub=args.nccl_ub,
-            disable_symmetric_registration=args.disable_symmetric_registration,
-        )
-        logger.info("Megatron-FSDP ready")
+        logger.info("Megatron-FSDP (class API) ready")
 
     else:  # pytorch FSDP2
         from torch.distributed._composable.fsdp import fully_shard as fsdp2_fully_shard

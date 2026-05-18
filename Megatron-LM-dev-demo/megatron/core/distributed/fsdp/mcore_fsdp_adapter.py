@@ -156,15 +156,11 @@ class FullyShardedDataParallel(_BaseDataParallel):
         is_expert_param = lambda n, p: ".experts." in n
         is_router_param = lambda n, p: ".router.weight" in n
 
-        if parallel_state.get_tensor_model_parallel_group():
-            tp_size = parallel_state.get_tensor_model_parallel_group().size()
-        else:
-            tp_size = 1
+        tp_group = parallel_state.get_tensor_model_parallel_group(check_initialized=False)
+        tp_size = tp_group.size() if tp_group is not None else 1
 
-        if parallel_state.get_expert_tensor_parallel_group():
-            expt_tp_size = parallel_state.get_expert_tensor_parallel_group().size()
-        else:
-            expt_tp_size = 1
+        expt_tp_group = parallel_state.get_expert_tensor_parallel_group(check_initialized=False)
+        expt_tp_size = expt_tp_group.size() if expt_tp_group is not None else 1
 
         param_to_direct_module = {}
         for name, m in module.named_modules():
